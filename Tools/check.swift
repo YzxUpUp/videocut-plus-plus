@@ -12,6 +12,9 @@ enum LocalChecks {
         print("下载清理、导出保留和目录边界检查通过")
         try checkHistory()
         try await checkHistoryDeletion()
+        if Tools.executable("ffmpeg") != nil, Tools.executable("ffprobe") != nil {
+            try await checkFixedBlur()
+        }
         if let path = ProcessInfo.processInfo.environment["VIDEOCUT_TEST_COLLECTION"] {
             try await checkCollection(path)
         }
@@ -50,6 +53,10 @@ enum LocalChecks {
         equal(CutPlanner.choose(candidates, duration: 197).map(\.seconds), [63, 143])
         equal(CutPlanner.choose([], duration: 197), [])
         equal(CutPlanner.choose([Cut(48, "整段保留")], duration: 58), [])
+        let shorter = [Cut(17, "过早"), Cut(29, "接近目标"), Cut(60, "自然边界"), Cut(91, "自然边界")]
+        equal(CutPlanner.choose(shorter, duration: 112, targetSeconds: 30).map(\.seconds), [29, 60, 91])
+        equal(CutPlanner.choose(shorter, duration: 30, targetSeconds: 30), [])
+        equal(CutPlanner.choose(shorter, duration: 112, targetSeconds: 0), [])
     }
 
     static func testRefinesNearSpeechEndAndRejectsMidSentence() {
@@ -139,6 +146,8 @@ enum LocalChecks {
         equal(records.first?.cuts, [cut])
         equal(records.first?.exports, [export])
         equal(records.first?.canOpen, false)
+        equal(records.first?.segmentTargetSeconds, nil)
+        equal(records.first?.fixedBlur, nil)
         print("历史记录保存、恢复和缺失原片状态检查通过")
     }
 
@@ -200,6 +209,40 @@ enum LocalChecks {
         print("历史删除预检、关联文件清理和共享文件保护检查通过")
     }
 
+    private static func checkFixedBlur() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("fixture.mp4")
+        _ = try await Tools.run("ffmpeg", [
+            "-v", "error", "-f", "lavfi", "-i",
+            "nullsrc=s=128x96:r=12:d=1,geq=lum='if(mod(X+Y,2),220,20)':cb=128:cr=128",
+            "-f", "lavfi", "-i", "sine=frequency=900:duration=1",
+            "-c:v", "libx264", "-crf", "12", "-c:a", "aac", "-shortest", source.path
+        ], in: root)
+        let region = try unwrap(FixedBlurRegion(CGRect(x: 0.50, y: 0, width: 0.50, height: 0.50)))
+        let output = try await Media.blurWatermark(source, directory: root, region: region, duration: 1) { _ in }
+        check(try await Media.probe(output, in: root).hasAudio)
+        let raw = root.appendingPathComponent("fixture.gray")
+        _ = try await Tools.run("ffmpeg", [
+            "-v", "error", "-i", output.path, "-map", "0:v:0", "-pix_fmt", "gray",
+            "-f", "rawvideo", raw.path
+        ], in: root)
+        let pixels = try Data(contentsOf: raw)
+        equal(pixels.count, 12 * 128 * 96)
+        for frame in 0..<12 {
+            let offset = frame * 128 * 96
+            let inside = offset + 24 * 128 + 95
+            let outside = offset + 72 * 128 + 95
+            check(abs(Int(pixels[inside]) - Int(pixels[inside + 1])) < 16)
+            check(abs(Int(pixels[outside]) - Int(pixels[outside + 1])) > 150)
+        }
+        let store = HistoryStore(file: root.appendingPathComponent("History.json"))
+        try store.write([HistoryEntry(id: UUID(), title: "固定模糊", fixedBlur: region)])
+        equal(try store.read().first?.fixedBlur, region)
+        print("固定模糊覆盖全部帧，保留区域外画面与音频，选框可从历史恢复")
+    }
+
     private static func checkCollection(_ path: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -231,7 +274,10 @@ enum LocalChecks {
                 let input = try unwrap(payload[provider == .openAI ? "input" : "messages"] as? [[String: Any]])
                 let content = try unwrap(input.first?["content"] as? [[String: Any]])
                 check(content.contains { $0["type"] as? String == (provider == .openAI ? "input_image" : "image_url") })
-                let marks = [57, 124, 181].map { seconds -> [String: Any] in
+                if requests == 5 {
+                    check(content.contains { ($0["text"] as? String)?.contains("目标每段约 30 秒") == true })
+                }
+                let marks = [27, 57, 124, 181].map { seconds -> [String: Any] in
                     ["seconds": seconds, "reason": "模拟回复：该段内容结束", "confidence": 0.9]
                 }
                 let raw = try JSONSerialization.data(withJSONObject: ["cuts": marks])
@@ -248,6 +294,12 @@ enum LocalChecks {
             let result = try await ai.suggest(info: info, frames: frames, captions: [], scenes: scenes) { _ in }
             equal(result.count, 3)
             equal(requests, 4)
+            let short = MediaInfo(duration: 58, hasAudio: false, fps: info.fps)
+            let custom = try await ai.suggest(info: short, frames: frames, captions: [], scenes: [], targetSeconds: 30) { _ in }
+            equal(custom.map(\.seconds), [27, 57])
+            let kept = try await ai.suggest(info: short, frames: frames, captions: [], scenes: [], targetSeconds: 80) { _ in }
+            equal(kept, [])
+            equal(requests, 5)
         }
     }
 

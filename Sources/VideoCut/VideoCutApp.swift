@@ -120,7 +120,7 @@ struct Editor: View {
             Button("好", role: .cancel) { workspace.error = nil }
         } message: { Text(workspace.error ?? "") }
         .onChange(of: workspace.busy) { _, busy in
-            if busy { ui.marking = false; ui.drag = nil }
+            if busy { ui.markingMode = nil; ui.drag = nil }
         }
         .preferredColorScheme(appearance.colorScheme)
     }
@@ -136,7 +136,7 @@ struct Editor: View {
                 .background(palette.panel, in: RoundedRectangle(cornerRadius: 8))
                 .onSubmit { if !workspace.busy && !workspace.link.isEmpty { workspace.download() } }
                 .accessibilityLabel("视频链接")
-            Button("下载并准备剪辑") { workspace.download() }
+            Button("下载视频") { workspace.download() }
                 .buttonStyle(.borderedProminent)
                 .disabled(workspace.busy || workspace.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button { chooseFile() } label: { Label("打开文件", systemImage: "folder") }
@@ -171,23 +171,30 @@ struct Editor: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                     if ui.marking {
                         GeometryReader { geo in
-                            let bounds = videoBounds(in: geo.size)
                             let rect = ui.drag ?? .zero
                             Color.black.opacity(0.04)
                                 .contentShape(Rectangle())
                                 .gesture(DragGesture(minimumDistance: 2).onChanged { v in
+                                    let bounds = videoBounds(in: geo.size)
+                                    guard !bounds.isEmpty else { return }
                                     let start = clamp(v.startLocation, to: bounds)
                                     let end = clamp(v.location, to: bounds)
                                     ui.drag = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                                                   width: abs(start.x - end.x), height: abs(start.y - end.y))
                                 }.onEnded { _ in
-                                    if let r = ui.drag, bounds.width > 0, bounds.height > 0 {
-                                        workspace.addSeed(CGRect(x: (r.minX - bounds.minX) / bounds.width,
-                                                                 y: (r.minY - bounds.minY) / bounds.height,
-                                                                 width: r.width / bounds.width, height: r.height / bounds.height))
+                                    let bounds = videoBounds(in: geo.size)
+                                    if let r = ui.drag, !bounds.isEmpty {
+                                        let region = CGRect(x: (r.minX - bounds.minX) / bounds.width,
+                                                            y: (r.minY - bounds.minY) / bounds.height,
+                                                            width: r.width / bounds.width, height: r.height / bounds.height)
+                                        switch ui.markingMode {
+                                        case .tracking: workspace.addSeed(region)
+                                        case .fixed: workspace.setFixedBlur(region)
+                                        case nil: break
+                                        }
                                     }
                                     ui.drag = nil
-                                    ui.marking = false
+                                    ui.markingMode = nil
                                 })
                             RoundedRectangle(cornerRadius: 2).fill(Palette.selection.opacity(0.13))
                                 .overlay(RoundedRectangle(cornerRadius: 2).stroke(Palette.selection, lineWidth: 2))
@@ -234,16 +241,33 @@ struct Editor: View {
                         }
                     }
                     HStack {
+                        Text("每段目标")
+                        TextField("每段目标时长", text: Binding(
+                            get: { workspace.segmentTargetText },
+                            set: { workspace.editSegmentTarget($0) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 60)
+                        Text("秒")
+                            .foregroundStyle(.secondary)
+                    }
+                    .disabled(workspace.playable == nil || workspace.busy || ui.marking)
+                    if workspace.segmentTargetSeconds == nil {
+                        Text("请输入大于 0 的整数秒。")
+                            .font(.caption).foregroundStyle(palette.warning)
+                    }
+                    HStack {
                         Button {
                             workspace.analyze()
-                        } label: { Label(workspace.analyzed ? "重新分析" : "AI 分析", systemImage: "sparkles") }
+                        } label: { Label(workspace.analyzed ? "重新 AI 分段" : "AI 分段", systemImage: "sparkles") }
+                        .disabled(workspace.segmentTargetSeconds == nil)
                         Button {
                             workspace.addCut()
                         } label: { Label("添加切点", systemImage: "plus") }
                     }
                     .disabled(workspace.playable == nil || workspace.busy || ui.marking)
                     if workspace.cuts.isEmpty {
-                        Text(workspace.analyzed ? "当前保留为一段" : "AI 根据内容建议切点，目标约 60 秒。")
+                        Text(workspace.analyzed ? "当前保留为一段" : "AI 会在目标时长附近寻找自然切点。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(Array(workspace.cuts.enumerated()), id: \.element.id) { index, cut in
@@ -280,19 +304,32 @@ struct Editor: View {
                     Text("去水印").font(.headline)
                     HStack {
                         Button {
-                            workspace.repair()
-                        } label: { Label(workspace.report == nil ? "检测并修补" : "重新处理", systemImage: "wand.and.stars") }
-                        Button(ui.marking ? "取消框选" : "框选水印") {
-                            workspace.player.pause()
-                            if !ui.marking && workspace.repaired != nil { workspace.compareOriginal = true }
-                            ui.marking.toggle()
-                            ui.drag = nil
+                            workspace.repairAutomatically()
+                        } label: {
+                            Label("自动检测修补", systemImage: "wand.and.stars")
+                        }
+                        .disabled(ui.marking)
+                        if workspace.fixedBlur == nil {
+                            Button(ui.markingMode == .tracking ? "取消框选" : "框选跟踪样本") { mark(.tracking) }
                         }
                     }.disabled(workspace.playable == nil || workspace.busy)
-                    if ui.marking {
-                        Text("在画面中拖动，框住完整水印。").font(.caption).foregroundStyle(palette.accent)
+                    HStack {
+                        Button(ui.markingMode == .fixed ? "取消框选" :
+                            workspace.fixedBlur == nil ? "手动框选固定模糊…" : "重选模糊区域…") { mark(.fixed) }
+                        if workspace.fixedBlur != nil {
+                            Button("清除模糊") { workspace.clearFixedBlur() }.buttonStyle(.link)
+                                .disabled(ui.marking)
+                        }
+                    }.disabled(workspace.playable == nil || workspace.busy)
+                    if workspace.fixedBlur != nil && workspace.maskNeedsUpdate {
+                        Button("重新模糊") { workspace.applyFixedBlur() }
+                            .disabled(workspace.busy || ui.marking)
                     }
-                    if !workspace.seeds.isEmpty {
+                    if ui.marking {
+                        Text(ui.markingMode == .fixed ? "拖动框选，整段视频都会模糊这个位置。" : "在画面中拖动，框住完整水印。")
+                            .font(.caption).foregroundStyle(palette.accent)
+                    }
+                    if !workspace.seeds.isEmpty && workspace.fixedBlur == nil {
                         HStack {
                             Text("已框选 \(workspace.seeds.count) 处").font(.caption).foregroundStyle(.secondary)
                             Spacer()
@@ -300,7 +337,10 @@ struct Editor: View {
                                 .disabled(workspace.busy)
                         }
                     }
-                    if let report = workspace.report {
+                    if workspace.fixedBlur != nil {
+                        Text(workspace.maskNeedsUpdate ? "待应用固定模糊" : "已对整段视频应用固定模糊")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if let report = workspace.report {
                         Text(report.repairedFrames > 0
                              ? "已修补 \(report.repairedFrames) 帧"
                              : "未检测到可靠的水印")
@@ -324,7 +364,8 @@ struct Editor: View {
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(workspace.playable == nil || workspace.busy || ui.marking || workspace.maskNeedsUpdate)
                 if workspace.maskNeedsUpdate {
-                    Text("水印框已变更，请先重新处理。").font(.caption).foregroundStyle(.secondary)
+                    Text(workspace.fixedBlur == nil ? "水印框已变更，请先重新处理。" : "完成固定模糊后可导出。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if let result = workspace.result {
                     Button {
@@ -373,9 +414,16 @@ struct Editor: View {
         }
     }
 
+    private func mark(_ mode: MarkingMode) {
+        workspace.player.pause()
+        if ui.markingMode != mode && workspace.repaired != nil { workspace.compareOriginal = true }
+        ui.markingMode = ui.markingMode == mode ? nil : mode
+        ui.drag = nil
+    }
+
     private func videoBounds(in size: CGSize) -> CGRect {
         let pixels = workspace.player.currentItem?.presentationSize ?? .zero
-        guard pixels.width > 0, pixels.height > 0 else { return CGRect(origin: .zero, size: size) }
+        guard pixels.width > 0, pixels.height > 0 else { return .zero }
         let scale = min(size.width / pixels.width, size.height / pixels.height)
         let width = pixels.width * scale
         let height = pixels.height * scale
@@ -696,9 +744,12 @@ private struct SetupView: View {
     }
 }
 
+private enum MarkingMode { case tracking, fixed }
+
 private final class EditorState: ObservableObject {
     @Published var showHistory = false
-    @Published var marking = false
+    @Published var markingMode: MarkingMode?
+    var marking: Bool { markingMode != nil }
     @Published var drag: CGRect?
     @Published var editing: Cut?
     @Published var seconds = ""

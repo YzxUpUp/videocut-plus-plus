@@ -20,6 +20,7 @@ final class Workspace: ObservableObject {
         didSet { UserDefaults.standard.set(provider.rawValue, forKey: "provider") }
     }
     @Published var cuts: [Cut] = []
+    @Published private(set) var segmentTargetText = String(CutPlanner.defaultTargetSeconds)
     @Published private(set) var original: URL?
     @Published private(set) var playable: URL?
     @Published private(set) var repaired: URL?
@@ -45,6 +46,7 @@ final class Workspace: ObservableObject {
         }
     }
     @Published private(set) var seeds: [MaskSeed] = []
+    @Published private(set) var fixedBlur: FixedBlurRegion?
     @Published private(set) var maskNeedsUpdate = false
     @Published private(set) var analyzed = false
     let player = AVPlayer()
@@ -89,6 +91,11 @@ final class Workspace: ObservableObject {
     var hasCookies: Bool { cookieFile != nil }
     var duration: Double { info?.duration ?? 0 }
     var downloadRoot: URL { downloadFolder ?? Self.jobsRoot }
+    var segmentTargetSeconds: Int? {
+        guard let seconds = Int(segmentTargetText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              seconds > 0 else { return nil }
+        return seconds
+    }
 
     func model(for provider: Provider) -> String {
         UserDefaults.standard.string(forKey: "model.\(provider.rawValue)") ?? provider.defaultModel
@@ -146,18 +153,7 @@ final class Workspace: ObservableObject {
             entry.directory = work
             entry.sourceLink = url
             try await self.load(entry)
-            var needsKey = false
-            if self.duration <= 60 {
-                self.keepShortVideo()
-            } else if let ai = try? AIClient.make(self.provider, model: self.model(for: self.provider)) {
-                try await self.analyzeLoaded(with: ai)
-            } else {
-                needsKey = true
-            }
-            if Tools.files.isExecutableFile(atPath: Tools.python.path) {
-                try await self.repairLoaded(id)
-            }
-            if needsKey { self.status = "下载完成。配置 API Key 后可开始 AI 分段。" }
+            self.status = "下载完成。可设置每段时长，再开始分段。"
         }
     }
 
@@ -278,7 +274,9 @@ final class Workspace: ObservableObject {
         entry.repaired = repaired
         entry.report = report
         entry.cuts = cuts
+        entry.segmentTargetSeconds = segmentTargetSeconds ?? entry.segmentTargetSeconds
         entry.seeds = seeds
+        entry.fixedBlur = fixedBlur
         entry.analyzed = analyzed
         entry.maskNeedsUpdate = maskNeedsUpdate
         activeHistory = entry
@@ -339,19 +337,31 @@ final class Workspace: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Self.downloadJobsKey) }
     }
 
+    func editSegmentTarget(_ text: String) {
+        guard !busy else { return }
+        segmentTargetText = text
+        if segmentTargetSeconds != nil { saveHistory() }
+    }
+
     func analyze() {
+        guard playable != nil, let target = segmentTargetSeconds else { return }
         launch("准备 AI 分析") { _ in
-            if self.duration <= 60 {
-                self.keepShortVideo()
+            if self.duration <= Double(target) {
+                self.keepShortVideo(targetSeconds: target)
             } else {
                 let ai = try AIClient.make(self.provider, model: self.model(for: self.provider))
-                try await self.analyzeLoaded(with: ai)
+                try await self.analyzeLoaded(with: ai, targetSeconds: target)
             }
         }
     }
 
-    func repair() {
-        launch("检测水印") { id in try await self.repairLoaded(id) }
+    func repairAutomatically() {
+        launch("检测水印") { id in try await self.repairLoaded(id, region: nil) }
+    }
+
+    func applyFixedBlur() {
+        guard let fixedBlur else { return }
+        launch("固定模糊") { id in try await self.repairLoaded(id, region: fixedBlur) }
     }
 
     func install() {
@@ -365,7 +375,7 @@ final class Workspace: ObservableObject {
     }
 
     func export(to destination: URL) {
-        guard let source = repaired ?? playable, let info, let original else { return }
+        guard !maskNeedsUpdate, let source = repaired ?? playable, let info, let original else { return }
         let cuts = self.cuts
         let title = videoTitle ?? original.deletingPathExtension().lastPathComponent
         launch("导出视频") { id in
@@ -446,6 +456,32 @@ final class Workspace: ObservableObject {
         status = "已清除纠正选框"
     }
 
+    func setFixedBlur(_ rect: CGRect) {
+        guard !busy, playable != nil else { return }
+        guard let region = FixedBlurRegion(rect) else {
+            status = "模糊区域太小，请重新框选。"
+            return
+        }
+        fixedBlur = region
+        maskNeedsUpdate = true
+        saveHistory()
+        applyFixedBlur()
+    }
+
+    func clearFixedBlur() {
+        guard !busy, fixedBlur != nil else { return }
+        let old = repaired
+        let time = currentTime
+        fixedBlur = nil
+        repaired = nil
+        report = nil
+        maskNeedsUpdate = !seeds.isEmpty
+        compareOriginal = false
+        show(playable, at: time)
+        if saveHistory(), let old { try? Tools.files.removeItem(at: old) }
+        status = "已清除固定模糊区域"
+    }
+
     private func load(_ entry: HistoryEntry) async throws {
         guard let source = entry.original, let directory = entry.directory, entry.canOpen else {
             throw AppError("找不到这条历史任务的原片。若分段文件仍在，可导入合集重新处理。")
@@ -473,30 +509,35 @@ final class Workspace: ObservableObject {
         info = details
         workspace = directory
         cuts = entry.cuts.filter { $0.seconds > 0 && $0.seconds < details.duration }
+        let target = entry.segmentTargetSeconds ?? CutPlanner.defaultTargetSeconds
+        segmentTargetText = String(target > 0 ? target : CutPlanner.defaultTargetSeconds)
         analyzed = entry.analyzed
         seeds = entry.seeds
-        maskNeedsUpdate = entry.maskNeedsUpdate || (entry.repaired != nil && repaired == nil && !seeds.isEmpty)
+        fixedBlur = entry.fixedBlur
+        maskNeedsUpdate = entry.maskNeedsUpdate || (repaired == nil &&
+            (fixedBlur != nil || (entry.repaired != nil && !seeds.isEmpty)))
         report = repaired == nil && (entry.report?.repairedFrames ?? 0) > 0 ? nil : entry.report
         result = entry.exports.last(where: { Tools.files.fileExists(atPath: $0.path) })
         show(repaired ?? ready, at: 0)
         saveHistory()
     }
 
-    private func keepShortVideo() {
+    private func keepShortVideo(targetSeconds: Int) {
         cuts = []
         analyzed = true
         saveHistory()
-        status = "视频不足或等于 60 秒，保留整段。"
+        status = "视频时长不超过 \(targetSeconds) 秒，保留整段。"
     }
 
-    private func analyzeLoaded(with ai: AIClient) async throws {
+    private func analyzeLoaded(with ai: AIClient, targetSeconds: Int) async throws {
         guard let source = playable, let info, let workspace else { throw AppError("请先载入视频。") }
         activity = "本地转写与提取画面"
         async let frames = Media.samples(source, in: workspace)
         async let captions = Media.captions(source, info: info, in: workspace)
         async let scenes = Media.scenes(source, in: workspace)
         let inputs = try await (frames, captions, scenes)
-        let suggestions = try await ai.suggest(info: info, frames: inputs.0, captions: inputs.1, scenes: inputs.2) {
+        let suggestions = try await ai.suggest(info: info, frames: inputs.0, captions: inputs.1, scenes: inputs.2,
+                                               targetSeconds: targetSeconds) {
             self.activity = $0
         }
         try Task.checkCancellation()
@@ -506,22 +547,38 @@ final class Workspace: ObservableObject {
         status = cuts.isEmpty ? "未找到可靠切点，已保留整段供复核。" : "已找到 \(cuts.count) 个切点"
     }
 
-    private func repairLoaded(_ id: UUID) async throws {
-        guard let source = playable, let workspace else { throw AppError("请先载入视频。") }
+    private func repairLoaded(_ id: UUID, region: FixedBlurRegion?) async throws {
+        guard let source = playable, let workspace, let info else { throw AppError("请先载入视频。") }
         let old = repaired
         let time = currentTime
         player.pause()
-        activity = "检测水印"
-        let (video, report) = try await Media.watermark(source, directory: workspace, seeds: seeds, progress: progress(id))
+        let video: URL?
+        let report: WatermarkReport?
+        let message: String
+        if let region {
+            activity = "固定模糊"
+            video = try await Media.blurWatermark(source, directory: workspace, region: region,
+                                                 duration: info.duration, progress: progress(id))
+            report = nil
+            message = "已对整段视频应用固定模糊"
+        } else {
+            activity = "检测水印"
+            let (processed, detection) = try await Media.watermark(source, directory: workspace, seeds: seeds,
+                                                                  progress: progress(id))
+            video = processed
+            report = detection
+            message = detection.detected == 0
+                ? "未检测到可靠的水印，可框选疑似水印后重新处理。"
+                : "已处理 \(detection.repairedFrames) 帧，\(detection.uncertain.count) 处待复核。"
+        }
         repaired = video
+        fixedBlur = region
         self.report = report
         maskNeedsUpdate = false
         compareOriginal = false
         show(video ?? source, at: time)
         if saveHistory(), let old { try? Tools.files.removeItem(at: old) }
-        status = report.detected == 0
-            ? "未检测到可靠的水印，可框选疑似水印后重新处理。"
-            : "已处理 \(report.repairedFrames) 帧，\(report.uncertain.count) 处待复核。"
+        status = message
     }
 
     private func makeDirectory() throws -> URL {
@@ -549,7 +606,9 @@ final class Workspace: ObservableObject {
         compareOriginal = false
         currentTime = 0
         cuts.removeAll()
+        segmentTargetText = String(CutPlanner.defaultTargetSeconds)
         seeds.removeAll()
+        fixedBlur = nil
         maskNeedsUpdate = false
         analyzed = false
         report = nil

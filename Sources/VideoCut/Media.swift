@@ -13,6 +13,27 @@ struct MaskSeed: Codable {
     let height: Double
 }
 
+struct FixedBlurRegion: Codable, Equatable {
+    let x: Double
+    let y: Double
+    let right: Double
+    let bottom: Double
+
+    init?(_ rect: CGRect) {
+        guard [rect.minX, rect.minY, rect.maxX, rect.maxY].allSatisfy(\.isFinite) else { return nil }
+        x = max(0, rect.minX)
+        y = max(0, rect.minY)
+        right = min(1, rect.maxX)
+        bottom = min(1, rect.maxY)
+        guard right - x >= 0.008, bottom - y >= 0.008 else { return nil }
+    }
+
+    var isValid: Bool {
+        x >= 0 && y >= 0 && right <= 1 && bottom <= 1 &&
+            right - x >= 0.008 && bottom - y >= 0.008
+    }
+}
+
 struct WatermarkReport: Codable {
     struct Interval: Codable, Identifiable {
         let start: Double
@@ -205,6 +226,43 @@ enum Media {
         let video = directory.appendingPathComponent("repair-\(id).mp4")
         try Tools.files.moveItem(at: draft, to: video)
         return (video, report)
+    }
+
+    static func blurWatermark(_ source: URL, directory: URL, region: FixedBlurRegion, duration: Double,
+                              progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+        guard region.isValid else { throw AppError("固定模糊区域无效，请重新框选。") }
+        let id = UUID().uuidString
+        let draft = directory.appendingPathComponent(".blur-\(id).mp4")
+        let output = directory.appendingPathComponent("repair-\(id).mp4")
+        defer { try? Tools.files.removeItem(at: draft) }
+
+        // Align the patch with the chroma grid so crop and overlay use the same pixels.
+        let left = "2*floor(iw*\(number(region.x))/2)"
+        let top = "2*floor(ih*\(number(region.y))/2)"
+        let width = "2*ceil(iw*\(number(region.right))/2)-\(left)"
+        let height = "2*ceil(ih*\(number(region.bottom))/2)-\(top)"
+        let overlayX = "2*floor(main_w*\(number(region.x))/2)"
+        let overlayY = "2*floor(main_h*\(number(region.y))/2)"
+        let graph = """
+        [0:V:0]pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p,split[base][patch];
+        [patch]crop=w='\(width)':h='\(height)':x='\(left)':y='\(top)',boxblur=luma_radius='floor(min(40,(min(w,h)-1)/2))':luma_power=3:chroma_radius='floor(min(20,(min(cw,ch)-1)/2))':chroma_power=3[blur];
+        [base][blur]overlay=x='\(overlayX)':y='\(overlayY)'[video]
+        """
+        _ = try await Tools.run("ffmpeg", base + [
+            "-progress", "pipe:1", "-i", source.path, "-filter_complex", graph,
+            "-map", "[video]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "17", "-fps_mode", "passthrough", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", draft.path
+        ], in: directory) { line in
+            let prefix = "out_time_us="
+            guard duration > 0, line.hasPrefix(prefix),
+                  let micros = Double(line.dropFirst(prefix.count)) else { return }
+            let fraction = min(0.99, max(0, micros / 1_000_000 / duration))
+            progress("固定模糊 \(Int(fraction * 100))%")
+        }
+        try Task.checkCancellation()
+        try Tools.files.moveItem(at: draft, to: output)
+        return output
     }
 
     static func collectionClips(in folder: URL) throws -> [URL] {

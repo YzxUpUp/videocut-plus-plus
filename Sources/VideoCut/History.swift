@@ -13,7 +13,9 @@ struct HistoryEntry: Codable, Identifiable {
     var repaired: URL?
     var report: WatermarkReport?
     var cuts: [Cut] = []
+    var segmentTargetSeconds: Int?
     var seeds: [MaskSeed] = []
+    var fixedBlur: FixedBlurRegion?
     var analyzed = false
     var maskNeedsUpdate = false
     var exports: [URL] = []

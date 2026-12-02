@@ -76,16 +76,20 @@ struct Cut: Codable, Identifiable, Equatable {
 }
 
 enum CutPlanner {
-    static func choose(_ candidates: [Cut], duration: Double) -> [Cut] {
+    static let defaultTargetSeconds = 60
+
+    static func choose(_ candidates: [Cut], duration: Double, targetSeconds: Int = defaultTargetSeconds) -> [Cut] {
+        guard targetSeconds > 0 else { return [] }
+        let target = Double(targetSeconds)
         var remaining = candidates.filter {
             $0.confidence >= 0.7 && $0.seconds.isFinite && $0.seconds > 0 && $0.seconds < duration
         }.sorted { $0.seconds < $1.seconds }
         var chosen: [Cut] = []
         var start = 0.0
-        while duration - start > 60 {
-            let lower = start + 45
-            let upper = start + 75
-            let ideal = start + 60
+        while duration - start > target {
+            let lower = start + target * 0.75
+            let upper = start + target * 1.25
+            let ideal = start + target
             let nearby = remaining.filter { (lower...upper).contains($0.seconds) }
             let best = nearby.min { a, b in
                 let da = abs(a.seconds - ideal)

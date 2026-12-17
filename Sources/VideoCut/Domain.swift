@@ -55,7 +55,7 @@ struct MediaInfo {
     let fps: Double
 }
 
-struct Caption {
+struct Caption: Codable {
     let start: Double
     let end: Double
     let text: String

@@ -80,7 +80,27 @@ struct DownloadCleanup {
         guard isJobFolder(work) else { return ([], []) }
         let generated = children(of: work).filter { matchesRegular($0, cachePattern) }
         let frames = isDirectory(samples) ? children(of: samples).filter { matchesRegular($0, framePattern) } : []
-        return (generated + frames, [samples, work])
+        var targets = generated + frames
+        var folders = [samples]
+        func analysisFolders(_ parent: URL) -> [URL] {
+            children(of: parent).filter {
+                $0.lastPathComponent.range(of: #"^analysis-[a-f0-9]{64}$"#, options: .regularExpression) != nil && isDirectory($0)
+            }
+        }
+        for directory in analysisFolders(work) {
+            targets += children(of: directory).filter { matchesRegular($0, #"^inputs\.json$"#) || matchesRegular($0, cachePattern) }
+            let images = directory.appendingPathComponent("samples", isDirectory: true)
+            if isDirectory(images) {
+                targets += children(of: images).filter { matchesRegular($0, framePattern) }
+                folders.append(images)
+            }
+            for model in analysisFolders(directory) {
+                targets += children(of: model).filter { matchesRegular($0, #"^window-\d+\.json$"#) }
+                folders.append(model)
+            }
+            folders.append(directory)
+        }
+        return (targets, folders + [work])
     }
 
     static func removeFiles(_ targets: [URL], emptyFolders: [URL]) throws {

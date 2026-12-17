@@ -16,6 +16,7 @@ struct HistoryEntry: Codable, Identifiable {
     var segmentTargetSeconds: Int?
     var seeds: [MaskSeed] = []
     var fixedBlur: FixedBlurRegion?
+    var additionalBlurs: [FixedBlurRegion]?
     var analyzed = false
     var maskNeedsUpdate = false
     var exports: [URL] = []

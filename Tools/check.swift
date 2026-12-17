@@ -94,7 +94,12 @@ enum LocalChecks {
         let importID = UUID().uuidString
         let previousJob = previous.appendingPathComponent(trackedID, isDirectory: true)
         let legacyJob = current.appendingPathComponent(legacyID, isDirectory: true)
+        let inputs = try AnalysisInputs.folder(jobs.appendingPathComponent(defaultID), key: "fixture")
+        let windows = try AnalysisInputs.folder(inputs, key: "model")
         let filesToClean = [
+            inputs.appendingPathComponent("inputs.json"),
+            inputs.appendingPathComponent("samples/000001.jpg"),
+            windows.appendingPathComponent("window-0.json"),
             jobs.appendingPathComponent("\(defaultID)/source.mp4"),
             jobs.appendingPathComponent("\(defaultID)/samples/000001.jpg"),
             jobs.appendingPathComponent("\(legacyID)/repair-\(UUID().uuidString).mp4"),
@@ -106,6 +111,7 @@ enum LocalChecks {
             jobs.appendingPathComponent("\(defaultID)/已导出/01.mp4"),
             jobs.appendingPathComponent("\(importID)/preview-\(UUID().uuidString).mp4"),
             current.appendingPathComponent("\(UUID().uuidString)/source.mp4"),
+            windows.appendingPathComponent("notes.txt"),
             legacyJob.appendingPathComponent("source.txt"),
             previousJob.appendingPathComponent("导出/01.mp4")
         ]
@@ -223,6 +229,26 @@ enum LocalChecks {
         let region = try unwrap(FixedBlurRegion(CGRect(x: 0.50, y: 0, width: 0.50, height: 0.50)))
         let output = try await Media.blurWatermark(source, directory: root, region: region, duration: 1) { _ in }
         check(try await Media.probe(output, in: root).hasAudio)
+        let other = try unwrap(FixedBlurRegion(CGRect(x: 0, y: 0.5, width: 0.4, height: 0.4)))
+        let details = try await Media.probe(source, in: root)
+        let selected = try await Media.export(source, info: details, cuts: [Cut(0.5, "test")],
+            selection: 1, regions: [region,other], destination: root, title: "selected") { _ in }
+        let part = try await Media.probe(selected.appendingPathComponent("02.mp4"), in: root)
+        check(part.hasAudio && abs(part.duration - 0.5) < 0.12)
+        let frames = try await Media.samples(source, in: root)
+        let cache = try AnalysisInputs.folder(root, key: "mock")
+        var calls = 0
+        let mock = AIClient(provider: .glm, model: "test", key: "mock") { req in
+            calls += 1
+            let json = #"{"choices":[{"message":{"content":"{\"cuts\":[]}"}}]}"#
+            return (Data(json.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        for target in [60,90] {
+            _ = try await mock.suggest(info: MediaInfo(duration: 100, hasAudio: false, fps: 12),
+                frames: frames, captions: [], scenes: [], targetSeconds: target, cache: cache) { _ in }
+        }
+        equal(calls, 1)
+        print("多区域单段导出、音频与时长、跨目标时长缓存检查通过")
         let raw = root.appendingPathComponent("fixture.gray")
         _ = try await Tools.run("ffmpeg", [
             "-v", "error", "-i", output.path, "-map", "0:v:0", "-pix_fmt", "gray",
@@ -275,7 +301,7 @@ enum LocalChecks {
                 let content = try unwrap(input.first?["content"] as? [[String: Any]])
                 check(content.contains { $0["type"] as? String == (provider == .openAI ? "input_image" : "image_url") })
                 if requests == 5 {
-                    check(content.contains { ($0["text"] as? String)?.contains("目标每段约 30 秒") == true })
+                    check(content.contains { ($0["text"] as? String)?.contains("全部有充分证据的自然边界") == true })
                 }
                 let marks = [27, 57, 124, 181].map { seconds -> [String: Any] in
                     ["seconds": seconds, "reason": "模拟回复：该段内容结束", "confidence": 0.9]
